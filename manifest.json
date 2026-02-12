@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Auto Bill Canceller",
+  "version": "1.0",
+  "description": "Automatically cancels unpaid bills across all sectors and localities",
+  "permissions": [
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "*://elgcd.punjab.gov.pk/*",
+    "*://*.punjab.gov.pk/*"
+  ],
+  "action": {
+    "default_title": "Cancel bills automatically"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
