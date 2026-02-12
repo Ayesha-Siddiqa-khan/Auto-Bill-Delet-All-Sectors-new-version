@@ -36,10 +36,19 @@
   // Global control flags and settings
   let shouldStop = false;
   let shouldSkip = false;
+  let shouldSkipRow = false;
   let isPaused = false;
   let processedBills = 0;
   let currentSectorIndex = 0;
   let sectorsToSkip = new Set();
+  let currentRowSignature = '';
+  let currentRowLabel = '';
+  let skipRowTargetSignature = '';
+  let skippedRowsInCurrentSector = new Set();
+  let failedAttemptsByRow = new Map();
+  let currentSectorSkippedRows = 0;
+  let currentSectorTotalUnpaid = 0;
+  const sectorStates = new Map();
   
   // Default settings
   let settings = {
@@ -253,31 +262,103 @@
   // ========== PROGRESS UI ==========
   let progressBox = null;
   let currentStepElement = null;
+  const escapeHtml = (value) => String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+  
+  function getSectorStateLabel(state) {
+    switch (state) {
+      case 'completed': return 'Complete';
+      case 'running': return 'In Progress';
+      case 'skipped': return 'Skipped';
+      case 'stopped': return 'Stopped';
+      case 'failed': return 'Failed';
+      case 'incomplete': return 'Incomplete';
+      case 'pending':
+      default:
+        return 'Pending';
+    }
+  }
+  
+  function setSectorState(sectorIndex, sectorName, state, note = '') {
+    sectorStates.set(sectorIndex, { name: sectorName, state, note });
+    renderSectorStatus();
+  }
+  
+  function renderSectorStatus() {
+    const completedEl = document.getElementById('completedSectors');
+    const incompleteEl = document.getElementById('incompleteSectors');
+    if (!completedEl || !incompleteEl) return;
+    
+    const sectors = Array.from(sectorStates.entries())
+      .map(([index, value]) => ({ index, ...value }))
+      .sort((a, b) => a.index - b.index);
+    
+    const completed = sectors.filter(item => item.state === 'completed');
+    const incomplete = sectors.filter(item => item.state !== 'completed');
+    
+    if (completed.length === 0) {
+      completedEl.innerHTML = '<div style="opacity:0.85;">No completed sectors yet</div>';
+    } else {
+      completedEl.innerHTML = completed.map(item => `
+        <div style="display:flex; align-items:center; gap:8px; padding:4px 0; font-size:12px;">
+          <span style="color:#c8f7c5;">✓</span>
+          <span>${item.index} - ${escapeHtml(item.name)}</span>
+        </div>
+      `).join('');
+    }
+    
+    if (incomplete.length === 0) {
+      incompleteEl.innerHTML = '<div style="opacity:0.85;">No incomplete sectors</div>';
+    } else {
+      incompleteEl.innerHTML = incomplete.map(item => `
+        <div style="display:flex; justify-content:space-between; gap:8px; padding:4px 0; font-size:12px;">
+          <span>${item.index} - ${escapeHtml(item.name)}</span>
+          <span style="opacity:0.9; white-space:nowrap;">${escapeHtml(item.note || getSectorStateLabel(item.state))}</span>
+        </div>
+      `).join('');
+    }
+  }
   
   function createProgressBox() {
     progressBox = document.createElement('div');
     progressBox.innerHTML = `
       <div style="cursor: move; padding: 10px; margin: -20px -20px 15px -20px; background: rgba(0,0,0,0.2); border-radius: 12px 12px 0 0;">
         <div style="font-size: 16px; font-weight: bold; display: flex; align-items: center; gap: 8px;">
-          <span style="font-size: 20px;">🗑️</span>
+          <span style="font-size: 20px;">[AB]</span>
           <span>Auto Bill Canceller</span>
         </div>
       </div>
       <div style="background: rgba(255,255,255,0.1); padding: 12px; border-radius: 8px; margin-bottom: 12px;">
-        <div style="font-size: 14px; font-weight: bold; margin-bottom: 8px;">📊 Progress</div>
+        <div style="font-size: 14px; font-weight: bold; margin-bottom: 8px;">Progress</div>
         <div id="statsDisplay" style="font-size: 13px;">Starting...</div>
+      </div>
+      <div style="background: rgba(255,255,255,0.12); padding: 12px; border-radius: 8px; margin-bottom: 12px;">
+        <div style="font-size: 14px; font-weight: bold; margin-bottom: 8px;">Sectors</div>
+        <div style="max-height: 170px; overflow-y: auto; padding-right: 4px;">
+          <div style="font-size: 13px; font-weight: bold; margin-bottom: 4px;">Completed Sectors</div>
+          <div id="completedSectors" style="margin-bottom: 8px; opacity: 0.95;">No completed sectors yet</div>
+          <div style="font-size: 13px; font-weight: bold; margin-bottom: 4px;">Incomplete Sectors</div>
+          <div id="incompleteSectors" style="opacity: 0.95;">No pending sectors</div>
+        </div>
       </div>
       <div id="currentStep" style="padding: 10px; background: rgba(255,255,255,0.1); border-radius: 5px; font-size: 13px; min-height: 20px;">Initializing...</div>
       <div style="display: flex; gap: 8px; margin-top: 12px;">
-        <button id="skipBtn" style="flex: 1; padding: 10px; border: none; background: #ff9800; color: white; border-radius: 6px; font-size: 13px; font-weight: bold; cursor: pointer;">
-          ⏭️ Skip
+        <button id="skipRowBtn" style="flex: 1; padding: 10px; border: none; background: #ff9800; color: white; border-radius: 6px; font-size: 13px; font-weight: bold; cursor: pointer;">
+          Skip Row
+        </button>
+        <button id="skipBtn" style="flex: 1; padding: 10px; border: none; background: #ff5722; color: white; border-radius: 6px; font-size: 13px; font-weight: bold; cursor: pointer;">
+          Skip Sector
         </button>
         <button id="pauseBtn" style="flex: 1; padding: 10px; border: none; background: #2196F3; color: white; border-radius: 6px; font-size: 13px; font-weight: bold; cursor: pointer;">
-          ⏸️ Pause
+          Pause
         </button>
       </div>
       <button id="stopBtn" style="width: 100%; margin-top: 8px; padding: 12px; border: none; background: #f44336; color: white; border-radius: 6px; font-size: 14px; font-weight: bold; cursor: pointer;">
-        ⏹️ Stop
+        Stop
       </button>
     `;
     progressBox.style.cssText = `
@@ -288,43 +369,58 @@
       font-family: Arial, sans-serif; min-width: 320px; max-width: 380px;
     `;
     document.body.appendChild(progressBox);
-    
+
     currentStepElement = document.getElementById('currentStep');
-    
+    renderSectorStatus();
+
+    document.getElementById('skipRowBtn').onclick = () => {
+      if (currentRowSignature) {
+        shouldSkipRow = true;
+        skipRowTargetSignature = currentRowSignature;
+        updateCurrentStep(`Row skip requested: ${currentRowLabel || ''}`.trim());
+      } else {
+        shouldSkipRow = true;
+        skipRowTargetSignature = '';
+        updateCurrentStep('Next unpaid row will be skipped');
+      }
+    };
+
     document.getElementById('skipBtn').onclick = () => {
       shouldSkip = true;
-      updateCurrentStep('⏭️ Skipping current sector...');
+      updateCurrentStep('Skipping current sector...');
     };
-    
+
     document.getElementById('pauseBtn').onclick = () => {
       isPaused = !isPaused;
       const btn = document.getElementById('pauseBtn');
       if (isPaused) {
         btn.style.background = '#4CAF50';
-        btn.innerHTML = '▶️ Resume';
-        updateCurrentStep('⏸️ Paused');
+        btn.innerHTML = 'Resume';
+        updateCurrentStep('Paused');
       } else {
         btn.style.background = '#2196F3';
-        btn.innerHTML = '⏸️ Pause';
-        updateCurrentStep('▶️ Resumed');
+        btn.innerHTML = 'Pause';
+        updateCurrentStep('Resumed');
       }
     };
-    
+
     document.getElementById('stopBtn').onclick = () => {
       shouldStop = true;
       document.getElementById('stopBtn').disabled = true;
       document.getElementById('stopBtn').style.background = '#999';
-      updateCurrentStep('🛑 Stopping...');
+      updateCurrentStep('Stopping...');
     };
   }
 
-  function updateStats(current, total) {
+  function updateStats(processedInSector = 0, totalUnpaid = 0, remainingUnpaid = 0) {
     const statsEl = document.getElementById('statsDisplay');
     if (statsEl) {
       statsEl.innerHTML = `
-        <div>🎯 Current Sector: ${currentSectorIndex}</div>
-        <div>✅ Bills Cancelled: ${processedBills}</div>
-        <div>📋 Current Page: ${current}/${total}</div>
+        <div>Current Sector: ${currentSectorIndex}</div>
+        <div>Bills Cancelled: ${processedBills}</div>
+        <div>Sector Progress: ${processedInSector}/${totalUnpaid}</div>
+        <div>Rows Skipped In Sector: ${currentSectorSkippedRows}</div>
+        <div>Remaining Unpaid Rows: ${remainingUnpaid}</div>
       `;
     }
   }
@@ -777,9 +873,87 @@
     return (button && isVisible(button)) ? button : null;
   }
 
+  function normalizeStatusText(value) {
+    return String(value || '').toLowerCase().replace(/[^a-z]/g, '');
+  }
+
+  function isUnpaidStatus(statusText) {
+    const normalized = normalizeStatusText(statusText);
+    return normalized.includes('unpaid');
+  }
+
+  function getStatusColumnIndex() {
+    const headerRows = Array.from(document.querySelectorAll('table thead tr'));
+    for (const headerRow of headerRows) {
+      const headers = Array.from(headerRow.querySelectorAll('th, td'));
+      const index = headers.findIndex(cell => (cell.textContent || '').toLowerCase().includes('status'));
+      if (index !== -1) return index;
+    }
+
+    const fallbackHeader = document.querySelector('table tr');
+    if (fallbackHeader) {
+      const headers = Array.from(fallbackHeader.querySelectorAll('th, td'));
+      const index = headers.findIndex(cell => (cell.textContent || '').toLowerCase().includes('status'));
+      if (index !== -1) return index;
+    }
+
+    return -1;
+  }
+
+  function getRowStatusText(row, statusColumnIndex) {
+    const cells = Array.from(row.querySelectorAll('td'));
+    if (statusColumnIndex >= 0 && statusColumnIndex < cells.length) {
+      return (cells[statusColumnIndex].textContent || '').trim();
+    }
+    return '';
+  }
+
+  function getRowSignature(row) {
+    const cells = Array.from(row.querySelectorAll('td'));
+    const usableCells = cells.slice(0, Math.max(1, cells.length - 2));
+    const signature = usableCells
+      .slice(0, 8)
+      .map(cell => (cell.textContent || '').replace(/\s+/g, ' ').trim())
+      .join('|');
+    return signature || (row.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  }
+
+  function getRowLabel(row) {
+    const cells = Array.from(row.querySelectorAll('td'))
+      .map(cell => (cell.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    if (cells.length >= 4) return `${cells[1]} / ${cells[3]}`;
+    if (cells.length >= 2) return `${cells[0]} / ${cells[1]}`;
+    return cells[0] || 'Unknown Row';
+  }
+
+  function registerSkippedRow(signature, reason = 'manual') {
+    if (!signature || skippedRowsInCurrentSector.has(signature)) {
+      return false;
+    }
+    skippedRowsInCurrentSector.add(signature);
+    currentSectorSkippedRows += 1;
+    log(`⏭️ Row skipped (${reason})`);
+    return true;
+  }
+
+  function getUnpaidRows(rows, statusColumnIndex, options = {}) {
+    const { requireAction = true, includeSkipped = false } = options;
+    return rows.filter(row => {
+      const statusText = getRowStatusText(row, statusColumnIndex);
+      if (!isUnpaidStatus(statusText)) return false;
+      if (requireAction && !hasActionButton(row)) return false;
+      if (!includeSkipped) {
+        const signature = getRowSignature(row);
+        if (skippedRowsInCurrentSector.has(signature)) return false;
+      }
+      return true;
+    });
+  }
+
   async function cancelBill(row, index) {
     await waitWhilePaused();
-    if (shouldStop || shouldSkip) return false;
+    if (shouldStop || shouldSkip || shouldSkipRow) return false;
 
     try {
       updateCurrentStep(`🔍 Processing bill ${index + 1}...`);
@@ -810,7 +984,7 @@
         return null;
       }, 5000);
 
-      if (!cancelBtn || shouldStop || shouldSkip) {
+      if (!cancelBtn || shouldStop || shouldSkip || shouldSkipRow) {
         warn('Cancel option not found');
         return false;
       }
@@ -831,7 +1005,7 @@
         return null;
       }, 5000);
 
-      if (!confirmBtn || shouldStop || shouldSkip) {
+      if (!confirmBtn || shouldStop || shouldSkip || shouldSkipRow) {
         warn('Confirmation button not found');
         return false;
       }
@@ -854,101 +1028,210 @@
   
   async function processSector(sectorIndex, sectorName) {
     await waitWhilePaused();
-    if (shouldStop) return false;
+    if (shouldStop) {
+      setSectorState(sectorIndex, sectorName, 'stopped', 'Stopped');
+      return false;
+    }
 
     if (sectorsToSkip.has(sectorIndex)) {
-      log(`⏭️ Skipping Sector ${sectorIndex}: ${sectorName} (pre-configured)`);
-      updateCurrentStep(`⏭️ Sector ${sectorIndex} skipped`);
+      log(`Skipping Sector ${sectorIndex}: ${sectorName} (pre-configured)`);
+      updateCurrentStep(`Sector ${sectorIndex} skipped`);
+      setSectorState(sectorIndex, sectorName, 'skipped', 'Pre-selected');
       return true;
     }
 
     shouldSkip = false;
+    shouldSkipRow = false;
     currentSectorIndex = sectorIndex;
-    
+    currentRowSignature = '';
+    currentRowLabel = '';
+    skipRowTargetSignature = '';
+    skippedRowsInCurrentSector = new Set();
+    failedAttemptsByRow = new Map();
+    currentSectorSkippedRows = 0;
+    currentSectorTotalUnpaid = 0;
+    setSectorState(sectorIndex, sectorName, 'running', 'In Progress');
+
     log(`\n${'='.repeat(60)}`);
-    log(`🎯 PROCESSING SECTOR ${sectorIndex}: ${sectorName}`);
+    log(`PROCESSING SECTOR ${sectorIndex}: ${sectorName}`);
     log('='.repeat(60));
 
-    // 1. Select Sector
+    const failSector = (state, note) => {
+      setSectorState(sectorIndex, sectorName, state, note);
+      if (note) updateCurrentStep(note);
+    };
+
     const sectorSelected = await selectDropdown('select[name="sector"], #sector', sectorIndex, 'Sector');
-    if (!sectorSelected || shouldStop || shouldSkip) return false;
+    if (!sectorSelected || shouldStop || shouldSkip) {
+      if (shouldStop) failSector('stopped', 'Stopped');
+      else if (shouldSkip) failSector('skipped', 'Skipped by user');
+      else failSector('failed', 'Sector select failed');
+      return false;
+    }
 
-    // 2. Select Locality (first option after default)
     const localitySelected = await selectDropdown('select[name="locality"], #locality', 1, 'Locality');
-    if (!localitySelected || shouldStop || shouldSkip) return false;
+    if (!localitySelected || shouldStop || shouldSkip) {
+      if (shouldStop) failSector('stopped', 'Stopped');
+      else if (shouldSkip) failSector('skipped', 'Skipped by user');
+      else failSector('failed', 'Locality select failed');
+      return false;
+    }
 
-    // 3. Select Status (Unpaid) - try multiple selectors and search terms
     const statusSelected = await selectDropdownByValue(
       ['#status', 'select[name="status"]', '#bill_status', 'select[name="bill_status"]', 'select'],
       'un-paid',
       'Status'
     );
-    if (!statusSelected || shouldStop || shouldSkip) return false;
+    if (!statusSelected || shouldStop || shouldSkip) {
+      if (shouldStop) failSector('stopped', 'Stopped');
+      else if (shouldSkip) failSector('skipped', 'Skipped by user');
+      else failSector('failed', 'Status select failed');
+      return false;
+    }
 
-    // 4. Click List Bill - try multiple variations
     const listClicked = await clickButton(['list bill', 'listbill', 'list', 'search', 'submit', 'filter']);
-    if (!listClicked || shouldStop || shouldSkip) return false;
-    await wait(2000); // Extra wait for table to load
+    if (!listClicked || shouldStop || shouldSkip) {
+      if (shouldStop) failSector('stopped', 'Stopped');
+      else if (shouldSkip) failSector('skipped', 'Skipped by user');
+      else failSector('failed', 'List bill click failed');
+      return false;
+    }
+    await wait(2000);
 
-    // 5. Set Items Per Page
     const itemsSet = await setItemsPerPage();
     if (!itemsSet) {
-      log('⚠️ Could not set items per page, continuing anyway...');
+      log('Could not set items per page, continuing anyway...');
     }
 
-    // 6. Process all bills
     let rows = getTableRows();
-    const totalBills = rows.length;
-    
-    log(`📋 Found ${totalBills} bills in this sector`);
-    updateStats(0, totalBills);
+    const statusColumnIndex = getStatusColumnIndex();
 
-    if (totalBills === 0) {
-      log('ℹ️ No bills found');
-      updateCurrentStep('ℹ️ No bills found');
+    if (statusColumnIndex === -1) {
+      warn('Status column not found; skipping sector for safety');
+      failSector('incomplete', 'Status column not found');
       return true;
     }
 
-    // Check if any row has action buttons
-    const hasAnyActions = rows.some(row => hasActionButton(row));
-    if (!hasAnyActions) {
-      log('⏭️ All action columns are empty, skipping sector');
-      updateCurrentStep('⏭️ No actions available');
-      await wait(2000);
+    const unpaidRowsAll = getUnpaidRows(rows, statusColumnIndex, { requireAction: false, includeSkipped: true });
+    const actionableUnpaidRows = getUnpaidRows(rows, statusColumnIndex, { requireAction: true, includeSkipped: false });
+    currentSectorTotalUnpaid = unpaidRowsAll.length;
+
+    log(`Found ${rows.length} rows in this sector`);
+    log(`Unpaid rows: ${unpaidRowsAll.length}, actionable unpaid rows: ${actionableUnpaidRows.length}`);
+    updateStats(0, currentSectorTotalUnpaid, unpaidRowsAll.length);
+
+    if (rows.length === 0) {
+      updateCurrentStep('No bills found');
+      setSectorState(sectorIndex, sectorName, 'completed', 'No rows');
       return true;
     }
 
-    // Process bills one by one
+    if (currentSectorTotalUnpaid === 0) {
+      updateCurrentStep('No unpaid rows in this sector');
+      setSectorState(sectorIndex, sectorName, 'completed', 'No unpaid rows');
+      return true;
+    }
+
+    if (actionableUnpaidRows.length === 0) {
+      updateCurrentStep('Unpaid rows have no actions');
+      setSectorState(sectorIndex, sectorName, 'incomplete', 'No action buttons for unpaid rows');
+      return true;
+    }
+
     let processedInSector = 0;
     while (true) {
       if (shouldStop) {
-        log('🛑 Process stopped');
+        log('Process stopped');
         break;
       }
 
       if (shouldSkip) {
-        log('⏭️ Skipping rest of sector');
+        log('Skipping rest of sector');
         break;
       }
 
-      // Get fresh row list (table updates after each cancellation)
       rows = getTableRows();
-      if (rows.length === 0) {
-        log('✅ All bills in this sector cancelled');
+      const remainingUnpaidRows = getUnpaidRows(rows, statusColumnIndex, { requireAction: false, includeSkipped: true });
+      const remainingActionableRows = getUnpaidRows(rows, statusColumnIndex, { requireAction: true, includeSkipped: false });
+      updateStats(processedInSector, currentSectorTotalUnpaid, remainingUnpaidRows.length);
+
+      if (remainingUnpaidRows.length === 0) {
+        log('All unpaid rows in this sector handled');
         break;
       }
 
-      // Always process first row (since rows shift up after deletion)
-      const success = await cancelBill(rows[0], processedInSector);
+      if (remainingActionableRows.length === 0) {
+        log('No actionable unpaid rows remaining');
+        break;
+      }
+
+      const rowToProcess = remainingActionableRows[0];
+      currentRowSignature = getRowSignature(rowToProcess);
+      currentRowLabel = getRowLabel(rowToProcess);
+
+      if (shouldSkipRow) {
+        if (!skipRowTargetSignature || skipRowTargetSignature === currentRowSignature) {
+          registerSkippedRow(currentRowSignature, 'manual');
+          shouldSkipRow = false;
+          skipRowTargetSignature = '';
+          updateCurrentStep(`Skipped row ${currentRowLabel}`);
+          currentRowSignature = '';
+          currentRowLabel = '';
+          await wait(300);
+          continue;
+        }
+
+        shouldSkipRow = false;
+        skipRowTargetSignature = '';
+      }
+
+      const success = await cancelBill(rowToProcess, processedInSector);
       if (success) {
         processedInSector++;
+        failedAttemptsByRow.delete(currentRowSignature);
+        if (shouldSkipRow && skipRowTargetSignature === currentRowSignature) {
+          shouldSkipRow = false;
+          skipRowTargetSignature = '';
+        }
+      } else {
+        const attempts = (failedAttemptsByRow.get(currentRowSignature) || 0) + 1;
+        failedAttemptsByRow.set(currentRowSignature, attempts);
+
+        if (shouldSkipRow && (!skipRowTargetSignature || skipRowTargetSignature === currentRowSignature)) {
+          registerSkippedRow(currentRowSignature, 'manual');
+          shouldSkipRow = false;
+          skipRowTargetSignature = '';
+          updateCurrentStep(`Skipped row ${currentRowLabel}`);
+        } else if (attempts >= 2) {
+          registerSkippedRow(currentRowSignature, `failed ${attempts} times`);
+          updateCurrentStep(`Row skipped after repeated failure (${currentRowLabel})`);
+        }
       }
 
-      updateStats(processedInSector, totalBills);
-      await wait(500); // Small delay between bills
+      currentRowSignature = '';
+      currentRowLabel = '';
+      const liveUnpaidRows = getUnpaidRows(getTableRows(), statusColumnIndex, { requireAction: false, includeSkipped: true });
+      updateStats(processedInSector, currentSectorTotalUnpaid, liveUnpaidRows.length);
+      await wait(500);
     }
 
-    log(`✅ Sector ${sectorIndex} complete (Cancelled: ${processedInSector})`);
+    const finalRows = getTableRows();
+    const unresolvedUnpaidRows = getUnpaidRows(finalRows, statusColumnIndex, { requireAction: false, includeSkipped: true });
+    updateStats(processedInSector, currentSectorTotalUnpaid, unresolvedUnpaidRows.length);
+
+    if (shouldStop) {
+      setSectorState(sectorIndex, sectorName, 'stopped', 'Stopped');
+    } else if (shouldSkip) {
+      setSectorState(sectorIndex, sectorName, 'skipped', 'Skipped by user');
+    } else if (unresolvedUnpaidRows.length === 0 && currentSectorSkippedRows === 0) {
+      setSectorState(sectorIndex, sectorName, 'completed', `Done (${processedInSector} cancelled)`);
+    } else if (unresolvedUnpaidRows.length === 0) {
+      setSectorState(sectorIndex, sectorName, 'incomplete', `${currentSectorSkippedRows} row(s) skipped`);
+    } else {
+      setSectorState(sectorIndex, sectorName, 'incomplete', `${unresolvedUnpaidRows.length} unpaid remaining`);
+    }
+
+    log(`Sector ${sectorIndex} complete (Cancelled: ${processedInSector}, Skipped Rows: ${currentSectorSkippedRows})`);
     return true;
   }
 
@@ -989,26 +1272,37 @@
         });
       }
 
-      log(`📊 Total sectors to process: ${sectors.length}`);
+      sectorStates.clear();
+      for (const sector of sectors) {
+        if (sectorsToSkip.has(sector.index)) {
+          setSectorState(sector.index, sector.name, 'skipped', 'Pre-selected');
+        } else {
+          setSectorState(sector.index, sector.name, 'pending', 'Pending');
+        }
+      }
+
+      log(`Total sectors to process: ${sectors.length}`);
 
       // Process each sector sequentially
-      for (const sector of sectors) {
+      for (let i = 0; i < sectors.length; i++) {
+        const sector = sectors[i];
+
         if (shouldStop) {
-          log('🛑 Process stopped by user');
+          log('Process stopped by user');
           break;
         }
 
         await processSector(sector.index, sector.name);
 
         if (shouldSkip) {
-          log(`⏭️ Sector ${sector.index} skipped by user`);
+          log(`Sector ${sector.index} skipped by user`);
           shouldSkip = false;
         }
 
         // Wait before next sector
-        if (sector.index < sectors.length) {
-          log(`⏱️ Waiting ${settings.delayBetweenSectors}ms before next sector...`);
-          updateCurrentStep(`⏱️ Waiting before next sector...`);
+        if (i < sectors.length - 1) {
+          log(`Waiting ${settings.delayBetweenSectors}ms before next sector...`);
+          updateCurrentStep('Waiting before next sector...');
           await wait(settings.delayBetweenSectors);
         }
       }
